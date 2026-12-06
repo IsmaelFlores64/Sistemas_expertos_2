@@ -159,6 +159,130 @@ class NodoTableau:
                 hijo.expandir()
 
 
+# --------3B. ENCADENAMIENTO HACIA ADELANTE Y HACIA ATRÁS----------
+# Trabaja con hechos (literales) y reglas "si ... entonces ..." cuyo antecedente
+# y consecuente son literales o conjunciones de literales.
+
+def _es_conj_literales(f):
+    return es_literal(f) or (isinstance(f, And) and _es_conj_literales(f.izq) and _es_conj_literales(f.der))
+
+def _aplanar(f):
+    return _aplanar(f.izq) + _aplanar(f.der) if isinstance(f, And) else [f]
+
+class Regla:
+    def __init__(self, antecedentes, consecuente):
+        self.antecedentes = antecedentes
+        self.consecuente = consecuente
+    def __str__(self):
+        return f"{' ∧ '.join(str(a) for a in self.antecedentes)} → {self.consecuente}"
+
+def extraer_base(formulas):
+    """Separa las fórmulas en hechos, reglas (tipo Horn con literales) e ignoradas."""
+    hechos, reglas, ignoradas = [], [], []
+
+    def agregar_regla(izq, der):
+        for c in _aplanar(der):
+            reglas.append(Regla(_aplanar(izq), c))
+
+    for f in formulas:
+        if _es_conj_literales(f):
+            for l in _aplanar(f):
+                if l not in hechos:
+                    hechos.append(l)
+        elif isinstance(f, Imp) and _es_conj_literales(f.izq) and _es_conj_literales(f.der):
+            agregar_regla(f.izq, f.der)
+        elif isinstance(f, Iff) and _es_conj_literales(f.izq) and _es_conj_literales(f.der):
+            agregar_regla(f.izq, f.der)
+            agregar_regla(f.der, f.izq)
+        else:
+            ignoradas.append(f)
+    return hechos, reglas, ignoradas
+
+def encadenar_adelante(hechos, reglas):
+    """Devuelve (conocidos, pasos, contradicciones). Cada paso = (regla, literal derivado)."""
+    conocidos = list(hechos)
+    pasos = []
+    cambio = True
+    while cambio:
+        cambio = False
+        for r in reglas:
+            if r.consecuente not in conocidos and all(a in conocidos for a in r.antecedentes):
+                conocidos.append(r.consecuente)
+                pasos.append((r, r.consecuente))
+                cambio = True
+    contradicciones = [l for l in conocidos if not isinstance(l, Not) and Not(l) in conocidos]
+    return conocidos, pasos, contradicciones
+
+def encadenar_atras(meta, hechos, reglas):
+    """Devuelve (se_prueba, traza). Parte de la meta y busca hacia atrás."""
+    traza = []
+
+    def probar(m, pila, nivel):
+        sangria = "   " * nivel
+        if m in hechos:
+            traza.append(f"{sangria}✓ {m} es un hecho")
+            return True
+        if m in pila:
+            traza.append(f"{sangria}↺ {m} ya se está probando (ciclo)")
+            return False
+        candidatas = [r for r in reglas if r.consecuente == m]
+        if not candidatas:
+            traza.append(f"{sangria}✕ {m}: no es hecho ni hay regla que lo concluya")
+            return False
+        for r in candidatas:
+            traza.append(f"{sangria}? {m}: probar con la regla [{r}]")
+            if all(probar(a, pila | {m}, nivel + 1) for a in r.antecedentes):
+                traza.append(f"{sangria}✓ {m} queda probado")
+                return True
+        traza.append(f"{sangria}✕ {m} no se pudo probar")
+        return False
+
+    ok = probar(meta, frozenset(), 0)
+    return ok, traza
+
+def _lineas_base(hechos, reglas, ignoradas):
+    out = ["  Hechos: " + (", ".join(str(h) for h in hechos) or "(ninguno)")]
+    out.append("  Reglas: " + ("; ".join(str(r) for r in reglas) or "(ninguna)"))
+    if ignoradas:
+        out.append("  (No aplican al encadenamiento: " + ", ".join(str(f) for f in ignoradas) + ")")
+    return out
+
+def texto_adelante(formulas):
+    hechos, reglas, ignoradas = extraer_base(formulas)
+    out = ["ENCADENAMIENTO HACIA ADELANTE (de los hechos hacia las conclusiones)"]
+    out += _lineas_base(hechos, reglas, ignoradas)
+    conocidos, pasos, contra = encadenar_adelante(hechos, reglas)
+    for i, (r, nuevo) in enumerate(pasos, 1):
+        out.append(f"  Paso {i}: [{r}] → se deriva {nuevo}")
+    if not pasos:
+        out.append("  No se pudo derivar nada nuevo.")
+    out.append("  Conocidos al final: " + (", ".join(str(c) for c in conocidos) or "(ninguno)"))
+    if contra:
+        out.append("  ⚠ Contradicción: se derivó " + ", ".join(f"{l} y ¬{l}" for l in contra))
+    return "\n".join(out) + "\n"
+
+def texto_atras(parser, formulas, meta_texto):
+    hechos, reglas, ignoradas = extraer_base(formulas)
+    out = ["ENCADENAMIENTO HACIA ATRÁS (de la meta hacia los hechos)"]
+    out += _lineas_base(hechos, reglas, ignoradas)
+    if not meta_texto.strip():
+        out.append("  Escribe una meta para probar (por ejemplo «Voy a trabajar»).")
+        return "\n".join(out) + "\n"
+    try:
+        meta = parser.parsear(meta_texto)
+    except ValueError as e:
+        out.append(f"  {e}")
+        return "\n".join(out) + "\n"
+    if not es_literal(meta):
+        out.append("  La meta debe ser un hecho simple (por ejemplo «voy a trabajar» o «no voy a trabajar»).")
+        return "\n".join(out) + "\n"
+    out.append(f"  Meta: {meta} = {con_mayusculas(meta_texto.strip().lower())}")
+    ok, traza = encadenar_atras(meta, hechos, reglas)
+    out += ["  " + t for t in traza]
+    out.append(f"  Resultado: {'la meta SÍ se deduce' if ok else 'la meta NO se puede deducir'}")
+    return "\n".join(out) + "\n"
+
+
 # ---------4. PERSONAJE Y ESCENARIOS--------
 
 PERSONAJE = {
@@ -197,6 +321,16 @@ CASOS = {
         "Es de día",
         "Llueve",
     ]),
+}
+
+# Meta sugerida para el encadenamiento hacia atrás de cada escenario
+METAS = {'1': "Voy a trabajar", '2': "Voy a trabajar"}
+
+# Métodos de inferencia que el usuario puede elegir
+METODOS = {
+    '1': ("Árbol semántico (tableau)", "tableau"),
+    '2': ("Encadenamiento hacia adelante", "adelante"),
+    '3': ("Encadenamiento hacia atrás", "atras"),
 }
 
 NOMBRES = ["Phineas", "Ferb", "Perry", "Candace", "Doofenshmirtz", "Isabella",
@@ -243,7 +377,7 @@ def modelo_de_rama(hoja):
         else: modelo[lit.sub.nombre] = "F"
     return modelo
 
-def resolver(reglas_texto, p):
+def resolver(reglas_texto, p, metodo="tableau", meta_texto=""):
     parser = ParserNL()
     try:
         formulas = [parser.parsear(r) for r in reglas_texto if r.strip()]
@@ -252,6 +386,13 @@ def resolver(reglas_texto, p):
         print(f"\n  Carl: Señor, hay un problema con el expediente. {e}")
         print("  Mayor Monogram: Corrígela con el formato «Si ..., entonces ...» e inténtalo de nuevo, Agente P.")
         return
+
+    # El encadenamiento se calcula antes de imprimir los átomos (la meta puede crear uno nuevo)
+    texto_cadena = ""
+    if metodo == "adelante":
+        texto_cadena = texto_adelante(formulas)
+    elif metodo == "atras":
+        texto_cadena = texto_atras(parser, formulas, meta_texto)
 
     # 1. Saludo, átomos y reglas
     print("\n" + "="*60)
@@ -262,14 +403,17 @@ def resolver(reglas_texto, p):
     print("\n  Reglas:")
     for i, f in enumerate(formulas, 1):
         print(f"    R{i}: {f}")
-
-    # 2. Árbol (tableau)
     print("\n" + "-"*60)
+
+    # 2. Método elegido
+    if metodo != "tableau":
+        print(texto_cadena)
+        return
+
     raiz = NodoTableau(formulas)
     raiz.expandir()
     imprimir_arbol(raiz, p)
 
-    # 3. Veredicto
     hojas = obtener_hojas(raiz)
     abiertas = [h for h in hojas if not h.cerrado]
     print("\n" + "-"*60)
@@ -296,8 +440,18 @@ def pedir_reglas_manual():
         reglas.append(linea)
     return reglas
 
+def pedir_metodo():
+    print("\nMétodo de inferencia:")
+    for k, (titulo, _) in METODOS.items():
+        print(f"  {k}. {titulo}")
+    while True:
+        opc = input("Método: ").strip()
+        if opc in METODOS:
+            return METODOS[opc][1]
+        print("Opción no válida, intenta de nuevo.")
+
 def menu_consola(cola=None):
-    """Menú en bucle. Si hay 'cola', también manda cada regla a la ventana gráfica."""
+    """Menú en bucle. Si hay 'cola', también manda cada consulta a la ventana gráfica."""
     while True:
         print(f"\nEscenarios de {PERSONAJE['nombre']}:")
         for k, (titulo, _) in CASOS.items():
@@ -323,9 +477,16 @@ def menu_consola(cola=None):
             print("Opción no válida, intenta de nuevo.")
             continue
 
-        resolver(reglas, PERSONAJE)
+        metodo = pedir_metodo()
+        meta = ""
+        if metodo == "atras":
+            sugerida = METAS.get(opc, "") if opc in CASOS else ""
+            aviso = f" (Enter = «{sugerida}»)" if sugerida else ""
+            meta = input(f"Meta a probar{aviso}: ").strip() or sugerida
+
+        resolver(reglas, PERSONAJE, metodo, meta)
         if cola is not None:
-            cola.put(("reglas", reglas))   # la ventana dibuja el mismo árbol
+            cola.put(("reglas", (reglas, metodo, meta)))   # la ventana muestra lo mismo
         input("\nPresiona Enter para volver al menú...")
 
 
@@ -390,7 +551,7 @@ class Caja:
         return max([base] + [h.profundidad_y() for h in self.hijos])
 
 
-def construir_reporte(parser, formulas, raiz):
+def construir_reporte(parser, formulas, raiz=None, metodo="tableau", meta_texto=""):
     p = PERSONAJE
     out = []
 
@@ -402,10 +563,18 @@ def construir_reporte(parser, formulas, raiz):
     out.append("\nReglas:\n")
     for i, f in enumerate(formulas, 1):
         out.append(f"  R{i}: {f}\n")
+    out.append("\n")
+
+    if metodo == "adelante":
+        out.append(texto_adelante(formulas))
+        return "".join(out)
+    if metodo == "atras":
+        out.append(texto_atras(parser, formulas, meta_texto))
+        return "".join(out)
 
     hojas = obtener_hojas(raiz)
     abiertas = [h for h in hojas if not h.cerrado]
-    out.append(f"\nRamas: {len(hojas)} → {len(hojas) - len(abiertas)} cerradas (✕) "
+    out.append(f"Ramas: {len(hojas)} → {len(hojas) - len(abiertas)} cerradas (✕) "
                f"y {len(abiertas)} abiertas (✓)\n\n")
 
     if abiertas:
@@ -452,9 +621,21 @@ class App:
         self.combo.pack(fill="x", pady=(0, 6))
         self.combo.bind("<<ComboboxSelected>>", self.cargar_escenario)
 
+        ttk.Label(izq, text="Método:").pack(anchor="w")
+        self.combo_metodo = ttk.Combobox(
+            izq, state="readonly", values=[titulo for titulo, _ in METODOS.values()],
+        )
+        self.combo_metodo.current(0)
+        self.combo_metodo.pack(fill="x", pady=(0, 6))
+        self.combo_metodo.bind("<<ComboboxSelected>>", self.actualizar_meta)
+
         ttk.Label(izq, text="Reglas (una por línea):").pack(anchor="w")
         self.txt_reglas = tk.Text(izq, height=8, wrap="word", font=self.fuente)
         self.txt_reglas.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(izq, text="Meta (solo para encadenamiento hacia atrás):").pack(anchor="w")
+        self.ent_meta = ttk.Entry(izq)
+        self.ent_meta.pack(fill="x", pady=(0, 6))
 
         botones = ttk.Frame(izq)
         botones.pack(fill="x", pady=(0, 4))
@@ -518,9 +699,13 @@ class App:
             while True:
                 tipo, dato = self.cola.get_nowait()
                 if tipo == "reglas":
+                    reglas, metodo, meta = dato
+                    claves = [m for _, m in METODOS.values()]
+                    self.combo_metodo.current(claves.index(metodo))
                     self.combo.current(len(self.combo["values"]) - 1)
                     self.txt_reglas.delete("1.0", "end")
-                    self.txt_reglas.insert("1.0", "\n".join(dato))
+                    self.txt_reglas.insert("1.0", "\n".join(reglas))
+                    self._poner_meta(meta)
                     self.resolver()
                 elif tipo == "salir":
                     self.root.destroy()
@@ -530,12 +715,28 @@ class App:
         self.root.after(150, self.revisar_cola)
 
     # ---------- Acciones ----------
+    def _metodo_actual(self):
+        return list(METODOS.values())[self.combo_metodo.current()][1]
+
+    def actualizar_meta(self, _evento=None):
+        estado = "normal" if self._metodo_actual() == "atras" else "disabled"
+        self.ent_meta.configure(state=estado)
+
+    def _poner_meta(self, texto):
+        self.ent_meta.configure(state="normal")
+        self.ent_meta.delete(0, "end")
+        self.ent_meta.insert(0, texto)
+        self.actualizar_meta()
+
     def cargar_escenario(self, _evento=None):
         idx = self.combo.current()
         self.txt_reglas.delete("1.0", "end")
         claves = list(CASOS.keys())
+        meta = ""
         if idx < len(claves):
             self.txt_reglas.insert("1.0", "\n".join(CASOS[claves[idx]][1]))
+            meta = METAS.get(claves[idx], "")
+        self._poner_meta(meta)
 
     def mostrar_atomos(self, parser=None):
         self.tabla_atomos.delete(*self.tabla_atomos.get_children())
@@ -546,6 +747,7 @@ class App:
 
     def limpiar(self):
         self.txt_reglas.delete("1.0", "end")
+        self._poner_meta("")
         self.canvas.delete("all")
         self.mostrar_atomos()
         self.mostrar_reporte("")
@@ -622,11 +824,26 @@ class App:
             )
             return
 
-        raiz = NodoTableau(formulas)
-        raiz.expandir()
-        self.mostrar_atomos(parser)
-        self.mostrar_reporte(construir_reporte(parser, formulas, raiz))
-        self.dibujar(raiz)
+        metodo = self._metodo_actual()
+        meta = self.ent_meta.get().strip()
+
+        if metodo == "tableau":
+            raiz = NodoTableau(formulas)
+            raiz.expandir()
+            self.mostrar_reporte(construir_reporte(parser, formulas, raiz))
+            self.mostrar_atomos(parser)
+            self.dibujar(raiz)
+        else:
+            reporte = construir_reporte(parser, formulas, None, metodo, meta)
+            self.mostrar_reporte(reporte)
+            self.mostrar_atomos(parser)   # después del reporte: la meta puede crear un átomo
+            self.canvas.delete("all")
+            self.canvas.configure(scrollregion=(0, 0, 0, 0))
+            self.canvas.create_text(
+                MARGEN, MARGEN, anchor="nw", font=self.fuente,
+                text="El encadenamiento no usa árbol.\n"
+                     "Elige «Árbol semántico (tableau)» en Método para verlo dibujado.",
+            )
 
     # ---------- Dibujo ----------
     def dibujar(self, raiz):
