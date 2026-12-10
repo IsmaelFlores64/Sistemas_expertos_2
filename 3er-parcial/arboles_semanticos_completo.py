@@ -1,7 +1,15 @@
 import re
+import sys
 import queue
 import textwrap
 import threading
+import importlib
+
+# Los módulos de encadenamiento (encadenamiento_adelante.py y encadenamiento_atras.py)
+# importan este archivo. Si este archivo se ejecuta directamente, esta línea hace que
+# ellos usen ESTE mismo programa en vez de cargar una copia.
+if __name__ == "__main__":
+    sys.modules.setdefault("arboles_semanticos_completo", sys.modules["__main__"])
 
 try:
     import tkinter as tk
@@ -116,8 +124,18 @@ def obtener_regla(f):
     if isinstance(f, Not) and isinstance(f.sub, Iff): return ('BETA', [[f.sub.izq, Not(f.sub.der)], [Not(f.sub.izq), f.sub.der]])
     return None
 
+LIMITE_NODOS = 400
+
+class TableauGrande(Exception):
+    """El árbol tendría demasiados nodos para mostrarse."""
+
 class NodoTableau:
+    total = 0   # nodos creados en el árbol actual
+
     def __init__(self, formulas_nuevas, formulas_rama=None, aplicadas=None):
+        NodoTableau.total += 1
+        if NodoTableau.total > LIMITE_NODOS:
+            raise TableauGrande()
         self.formulas = list(formulas_nuevas)
         self.formulas_rama = list(formulas_rama) if formulas_rama else list(formulas_nuevas)
         self.aplicadas = set(aplicadas) if aplicadas else set()
@@ -159,9 +177,20 @@ class NodoTableau:
                 hijo.expandir()
 
 
-# --------3B. ENCADENAMIENTO HACIA ADELANTE Y HACIA ATRÁS----------
-# Trabaja con hechos (literales) y reglas "si ... entonces ..." cuyo antecedente
+def construir_tableau(formulas):
+    NodoTableau.total = 0
+    raiz = NodoTableau(formulas)
+    raiz.expandir()
+    return raiz
+
+MSG_GRANDE = (f"este expediente tiene demasiadas ramas (más de {LIMITE_NODOS} nodos) y el árbol "
+              "no cabría en pantalla. Usa el encadenamiento hacia adelante o hacia atrás con estas reglas, "
+              "o prueba el árbol con menos reglas.")
+
+# --------3B. BASE DE CONOCIMIENTO (hechos y reglas) Y LLAMADA A LOS ENCADENAMIENTOS----------
+# Separa las fórmulas en hechos y reglas "si ... entonces ..." cuyo antecedente
 # y consecuente son literales o conjunciones de literales.
+# El encadenamiento hacia adelante y hacia atrás viven en sus propios archivos.
 
 def _es_conj_literales(f):
     return es_literal(f) or (isinstance(f, And) and _es_conj_literales(f.izq) and _es_conj_literales(f.der))
@@ -170,9 +199,10 @@ def _aplanar(f):
     return _aplanar(f.izq) + _aplanar(f.der) if isinstance(f, And) else [f]
 
 class Regla:
-    def __init__(self, antecedentes, consecuente):
+    def __init__(self, antecedentes, consecuente, num=None):
         self.antecedentes = antecedentes
         self.consecuente = consecuente
+        self.num = num   # número de la regla original (R1, R2...)
     def __str__(self):
         return f"{' ∧ '.join(str(a) for a in self.antecedentes)} → {self.consecuente}"
 
@@ -180,107 +210,38 @@ def extraer_base(formulas):
     """Separa las fórmulas en hechos, reglas (tipo Horn con literales) e ignoradas."""
     hechos, reglas, ignoradas = [], [], []
 
-    def agregar_regla(izq, der):
+    def agregar_regla(izq, der, num):
         for c in _aplanar(der):
-            reglas.append(Regla(_aplanar(izq), c))
+            reglas.append(Regla(_aplanar(izq), c, num))
 
-    for f in formulas:
+    for num, f in enumerate(formulas, 1):
         if _es_conj_literales(f):
             for l in _aplanar(f):
                 if l not in hechos:
                     hechos.append(l)
         elif isinstance(f, Imp) and _es_conj_literales(f.izq) and _es_conj_literales(f.der):
-            agregar_regla(f.izq, f.der)
+            agregar_regla(f.izq, f.der, num)
         elif isinstance(f, Iff) and _es_conj_literales(f.izq) and _es_conj_literales(f.der):
-            agregar_regla(f.izq, f.der)
-            agregar_regla(f.der, f.izq)
+            agregar_regla(f.izq, f.der, num)
+            agregar_regla(f.der, f.izq, num)
         else:
             ignoradas.append(f)
     return hechos, reglas, ignoradas
 
-def encadenar_adelante(hechos, reglas):
-    """Devuelve (conocidos, pasos, contradicciones). Cada paso = (regla, literal derivado)."""
-    conocidos = list(hechos)
-    pasos = []
-    cambio = True
-    while cambio:
-        cambio = False
-        for r in reglas:
-            if r.consecuente not in conocidos and all(a in conocidos for a in r.antecedentes):
-                conocidos.append(r.consecuente)
-                pasos.append((r, r.consecuente))
-                cambio = True
-    contradicciones = [l for l in conocidos if not isinstance(l, Not) and Not(l) in conocidos]
-    return conocidos, pasos, contradicciones
 
-def encadenar_atras(meta, hechos, reglas):
-    """Devuelve (se_prueba, traza). Parte de la meta y busca hacia atrás."""
-    traza = []
-
-    def probar(m, pila, nivel):
-        sangria = "   " * nivel
-        if m in hechos:
-            traza.append(f"{sangria}✓ {m} es un hecho")
-            return True
-        if m in pila:
-            traza.append(f"{sangria}↺ {m} ya se está probando (ciclo)")
-            return False
-        candidatas = [r for r in reglas if r.consecuente == m]
-        if not candidatas:
-            traza.append(f"{sangria}✕ {m}: no es hecho ni hay regla que lo concluya")
-            return False
-        for r in candidatas:
-            traza.append(f"{sangria}? {m}: probar con la regla [{r}]")
-            if all(probar(a, pila | {m}, nivel + 1) for a in r.antecedentes):
-                traza.append(f"{sangria}✓ {m} queda probado")
-                return True
-        traza.append(f"{sangria}✕ {m} no se pudo probar")
-        return False
-
-    ok = probar(meta, frozenset(), 0)
-    return ok, traza
-
-def _lineas_base(hechos, reglas, ignoradas):
-    out = ["  Hechos: " + (", ".join(str(h) for h in hechos) or "(ninguno)")]
-    out.append("  Reglas: " + ("; ".join(str(r) for r in reglas) or "(ninguna)"))
-    if ignoradas:
-        out.append("  (No aplican al encadenamiento: " + ", ".join(str(f) for f in ignoradas) + ")")
-    return out
-
-def texto_adelante(formulas):
-    hechos, reglas, ignoradas = extraer_base(formulas)
-    out = ["ENCADENAMIENTO HACIA ADELANTE (de los hechos hacia las conclusiones)"]
-    out += _lineas_base(hechos, reglas, ignoradas)
-    conocidos, pasos, contra = encadenar_adelante(hechos, reglas)
-    for i, (r, nuevo) in enumerate(pasos, 1):
-        out.append(f"  Paso {i}: [{r}] → se deriva {nuevo}")
-    if not pasos:
-        out.append("  No se pudo derivar nada nuevo.")
-    out.append("  Conocidos al final: " + (", ".join(str(c) for c in conocidos) or "(ninguno)"))
-    if contra:
-        out.append("  ⚠ Contradicción: se derivó " + ", ".join(f"{l} y ¬{l}" for l in contra))
-    return "\n".join(out) + "\n"
-
-def texto_atras(parser, formulas, meta_texto):
-    hechos, reglas, ignoradas = extraer_base(formulas)
-    out = ["ENCADENAMIENTO HACIA ATRÁS (de la meta hacia los hechos)"]
-    out += _lineas_base(hechos, reglas, ignoradas)
-    if not meta_texto.strip():
-        out.append("  Escribe una meta para probar (por ejemplo «Arranco la carrera»).")
-        return "\n".join(out) + "\n"
+def _cargar(nombre):
     try:
-        meta = parser.parsear(meta_texto)
-    except ValueError as e:
-        out.append(f"  {e}")
-        return "\n".join(out) + "\n"
-    if not es_literal(meta):
-        out.append("  La meta debe ser un hecho simple (por ejemplo «arranco la carrera» o «no arranco la carrera»).")
-        return "\n".join(out) + "\n"
-    out.append(f"  Meta: {meta} = {con_mayusculas(meta_texto.strip().lower())}")
-    ok, traza = encadenar_atras(meta, hechos, reglas)
-    out += ["  " + t for t in traza]
-    out.append(f"  Resultado: {'la meta SÍ se deduce' if ok else 'la meta NO se puede deducir'}")
-    return "\n".join(out) + "\n"
+        return importlib.import_module(nombre)
+    except ImportError as e:
+        raise ImportError(f"No encontré {nombre}.py: ponlo en la misma carpeta que este archivo.") from e
+
+def usar_adelante():
+    """Carga encadenamiento_adelante.py solo cuando se necesita."""
+    return _cargar("encadenamiento_adelante")
+
+def usar_atras():
+    """Carga encadenamiento_atras.py solo cuando se necesita."""
+    return _cargar("encadenamiento_atras")
 
 
 # ---------4. PERSONAJE Y ESCENARIOS--------
@@ -291,6 +252,27 @@ PERSONAJE = {
     "cerrada": "¡CHOQUE EN PISTA!",
     "abierta": "PISTA LIBRE",
     "escenario": "Carrera",
+    "adivina_intro": [
+        ("Rayo McQueen", "¡Piloto, piensa en un carro de mi catálogo! Yo te hago preguntas de sí, no o no sé hasta adivinar cuál es."),
+    ],
+    "adivina_si": [
+        ("Mate", "¡Eso estuvo buenísimo, Rayo! ¿Jugamos otra vez?"),
+    ],
+    "adivina_no": [
+        ("Rayo McQueen", "Hmm... ninguno de los modelos de mi catálogo encaja con tus respuestas."),
+        ("Mate", "Quizá es un carro que todavía no conocemos, Rayo."),
+    ],
+    "atras_intro": [
+        ("Rayo McQueen", "¡Piloto, piensa en un carro! Voy a hacerte preguntas: respóndeme sí, no o no sé. Con tus respuestas armo la cadena que demuestra si es el modelo de tu meta."),
+    ],
+    "atras_si": [
+        ("Rayo McQueen", "¡Ka-chow! Se puede DEMOSTRAR la meta: esa cadena nos lleva directo a la línea de meta."),
+        ("Mate", "¡Qué bien lo hicimos, Rayo!"),
+    ],
+    "atras_no": [
+        ("Rayo McQueen", "Hmm... con lo que sé NO se puede demostrar la meta. Nos faltan datos en la pista."),
+        ("Mate", "Quizá falta otra regla, Rayo, o saber algo más."),
+    ],
     "saludo": [
         ("Rayo McQueen", "¡Bienvenido a Radiador Springs, piloto! Llegaron unas reglas sospechosas a la pista. ¡Mate, la bitácora!"),
         ("Mate", "Aquí la traigo, Rayo. Esto fue lo que logramos descifrar:"),
@@ -310,21 +292,43 @@ PERSONAJE = {
 }
 
 CASOS = {
-    '1': ("Consistente", [
-        "Si hay luz verde, entonces arranco la carrera",
-        "Si hay aceite en la pista, entonces no arranco la carrera",
-        "Hay luz verde",
+    '1': ("Consistente (Porsche 911)", [
+        "Si tiene dos puertas y tiene techo bajo y tiene motor potente, entonces es un deportivo",
+        "Si es de origen alemán y es un deportivo y tiene motor trasero, entonces es un Porsche 911",
+        "Si es un Porsche 911, entonces no es un Fiat 500",
+        "Tiene dos puertas",
+        "Tiene techo bajo",
+        "Tiene motor potente",
+        "Es de origen alemán",
+        "Tiene motor trasero",
     ]),
-    '2': ("Inconsistente", [
-        "Si hay luz verde, entonces arranco la carrera",
-        "Si hay aceite en la pista, entonces no arranco la carrera",
-        "Hay luz verde",
-        "Hay aceite en la pista",
+    '2': ("Inconsistente (Porsche y Fiat)", [
+        "Si tiene dos puertas y tiene techo bajo y tiene motor potente, entonces es un deportivo",
+        "Si es de origen alemán y es un deportivo y tiene motor trasero, entonces es un Porsche 911",
+        "Si es un Porsche 911, entonces no es un Fiat 500",
+        "Tiene dos puertas",
+        "Tiene techo bajo",
+        "Tiene motor potente",
+        "Es de origen alemán",
+        "Tiene motor trasero",
+        "Es un Fiat 500",
+    ]),
+    '3': ("Catálogo de modelos (Rayo pregunta)", [
+        "Si tiene dos puertas y tiene techo bajo y tiene motor potente, entonces es un deportivo",
+        "Si es de origen alemán y es un deportivo y tiene motor trasero, entonces es un Porsche 911",
+        "Si es de origen estadounidense y es un deportivo y tiene motor delantero, entonces es un Ford Mustang",
+        "Si es de origen italiano y es un deportivo y tiene motor central, entonces es un Ferrari",
+        "Si tiene techo alto y tiene puerta lateral corrediza, entonces es una van",
+        "Si es de origen alemán y es una van y tiene motor trasero, entonces es un Volkswagen Combi",
+        "Si tiene tamaño pequeño y consume poco combustible, entonces es un auto compacto",
+        "Si es de origen alemán y es un auto compacto y tiene motor trasero, entonces es un Volkswagen Beetle",
+        "Si es de origen italiano y es un auto compacto, entonces es un Fiat 500",
+        "Si tiene caja de carga abierta y es de origen estadounidense, entonces es un Ford F-150",
     ]),
 }
 
 # Meta sugerida para el encadenamiento hacia atrás de cada escenario
-METAS = {'1': "Arranco la carrera", '2': "Arranco la carrera"}
+METAS = {'1': "Es un Porsche 911", '2': "Es un Porsche 911", '3': "Es un Porsche 911"}
 
 # Métodos de inferencia que el usuario puede elegir
 METODOS = {
@@ -334,12 +338,14 @@ METODOS = {
 }
 
 NOMBRES = ["Rayo McQueen", "Mate", "Radiador Springs", "Doc Hudson", "Sally",
-           "Luigi", "Guido", "Flo", "Sheriff", "Chick Hicks"]
+           "Luigi", "Guido", "Flo", "Sheriff", "Chick Hicks",
+           "Porsche 911", "Ford Mustang", "Ford F-150", "Volkswagen Combi",
+           "Volkswagen Beetle", "Fiat 500", "Ferrari"]
 
 def con_mayusculas(t):
     # El parser pasa todo a minúsculas; aquí devolvemos las mayúsculas a los nombres
     for n in NOMBRES:
-        t = re.sub(rf'\b{n.lower()}\b', n, t)
+        t = re.sub(rf'\b{re.escape(n.lower())}\b', n, t)
     return t
 
 def decir(lineas):
@@ -390,9 +396,12 @@ def resolver(reglas_texto, p, metodo="tableau", meta_texto=""):
     # El encadenamiento se calcula antes de imprimir los átomos (la meta puede crear uno nuevo)
     texto_cadena = ""
     if metodo == "adelante":
-        texto_cadena = texto_adelante(formulas)
-    elif metodo == "atras":
-        texto_cadena = texto_atras(parser, formulas, meta_texto)
+        texto_cadena = usar_adelante().texto_adelante(formulas, parser)
+    elif metodo == "atras" and meta_texto.strip():
+        try:
+            parser.parsear(meta_texto)   # crea el átomo de la meta antes de mostrar los átomos
+        except ValueError:
+            pass
 
     # 1. Saludo, átomos y reglas
     print("\n" + "="*60)
@@ -406,12 +415,25 @@ def resolver(reglas_texto, p, metodo="tableau", meta_texto=""):
     print("\n" + "-"*60)
 
     # 2. Método elegido
+    if metodo == "atras":
+        atras = usar_atras()
+        if meta_texto.strip():
+            decir(p["atras_intro"])
+            texto, respuestas = atras.texto_atras(parser, formulas, meta_texto, preguntar_consola)
+        else:
+            decir(p["adivina_intro"])     # sin meta: Rayo pregunta hasta adivinar
+            texto, respuestas = atras.adivinar(formulas, parser, preguntar_consola)
+        print("\n" + texto)
+        return respuestas
     if metodo != "tableau":
         print(texto_cadena)
         return
 
-    raiz = NodoTableau(formulas)
-    raiz.expandir()
+    try:
+        raiz = construir_tableau(formulas)
+    except TableauGrande:
+        print(f"\n  Mate: Rayo, {MSG_GRANDE}")
+        return
     imprimir_arbol(raiz, p)
 
     hojas = obtener_hojas(raiz)
@@ -430,6 +452,18 @@ def resolver(reglas_texto, p, metodo="tableau", meta_texto=""):
         decir(p["fin_ok"])
     else:
         decir(p["mal"])
+
+def preguntar_consola(nombre, texto, n, restantes=None):
+    """Pregunta estilo Akinator: True = sí, False = no, None = no sé."""
+    print(f"\n  Pregunta {n} — Rayo McQueen: ¿Es cierto que {texto}?")
+    if restantes:
+        print(f"     (Aún considero {len(restantes)}: {', '.join(restantes)})")
+    while True:
+        r = input("  Responde (s = sí, n = no, ? = no sé): ").strip().lower()
+        if r in ('s', 'si', 'sí'): return True
+        if r in ('n', 'no'): return False
+        if r in ('?', 'ns', 'no se', 'no sé'): return None
+        print("  Responde con s, n o ?.")
 
 def pedir_reglas_manual():
     print("Escribe una regla por línea (línea vacía para terminar):")
@@ -456,7 +490,7 @@ def menu_consola(cola=None):
         print(f"\nEscenarios de {PERSONAJE['nombre']}:")
         for k, (titulo, _) in CASOS.items():
             print(f"  {k}. {titulo}")
-        print("  3. Escribir mis propias reglas")
+        print("  4. Escribir mis propias reglas")
         print("  0. Salir")
 
         opc = input("\nOpción: ").strip()
@@ -466,7 +500,7 @@ def menu_consola(cola=None):
             if cola is not None:
                 cola.put(("salir", None))
             break
-        elif opc == '3':
+        elif opc == '4':
             reglas = pedir_reglas_manual()
             if not reglas:
                 print("No escribiste ninguna regla.")
@@ -480,13 +514,13 @@ def menu_consola(cola=None):
         metodo = pedir_metodo()
         meta = ""
         if metodo == "atras":
-            sugerida = METAS.get(opc, "") if opc in CASOS else ""
-            aviso = f" (Enter = «{sugerida}»)" if sugerida else ""
-            meta = input(f"Meta a probar{aviso}: ").strip() or sugerida
+            ejemplo = METAS.get(opc, "") if opc in CASOS else ""
+            ayuda = f"ej. «{ejemplo}»; " if ejemplo else ""
+            meta = input(f"Meta a probar ({ayuda}Enter = que Rayo adivine): ").strip()
 
-        resolver(reglas, PERSONAJE, metodo, meta)
+        respuestas = resolver(reglas, PERSONAJE, metodo, meta)
         if cola is not None:
-            cola.put(("reglas", (reglas, metodo, meta)))   # la ventana muestra lo mismo
+            cola.put(("reglas", (reglas, metodo, meta, respuestas)))   # la ventana muestra lo mismo
         input("\nPresiona Enter para volver al menú...")
 
 
@@ -505,8 +539,10 @@ ESTILOS = {
 
 class Caja:
     """Información de dibujo de un nodo del tableau."""
-    def __init__(self, nodo, p, fuente):
+    def __init__(self, nodo, p, fuente, z=1.0):
         self.nodo = nodo
+        self.gap_x = GAP_X * z
+        self.gap_y = GAP_Y * z
         f_str = ", ".join(str(f) for f in nodo.formulas)
         self.lineas = textwrap.wrap(f_str, WRAP, break_long_words=False) or [""]
 
@@ -523,13 +559,13 @@ class Caja:
         self.estado = textwrap.wrap(estado, WRAP, break_long_words=False)
 
         todas = self.lineas + self.estado
-        self.ancho = max(fuente.measure(l) for l in todas) + 2 * PAD_X
-        self.alto = (len(todas) * fuente.metrics("linespace")) + 2 * PAD_Y + 4
+        self.ancho = max(fuente.measure(l) for l in todas) + 2 * PAD_X * z
+        self.alto = (len(todas) * fuente.metrics("linespace")) + 2 * PAD_Y * z + 4
 
-        self.hijos = [Caja(h, p, fuente) for h in nodo.hijos]
+        self.hijos = [Caja(h, p, fuente, z) for h in nodo.hijos]
 
         if self.hijos:
-            suma = sum(h.ancho_sub for h in self.hijos) + GAP_X * (len(self.hijos) - 1)
+            suma = sum(h.ancho_sub for h in self.hijos) + self.gap_x * (len(self.hijos) - 1)
             self.ancho_sub = max(self.ancho, suma)
         else:
             self.ancho_sub = self.ancho
@@ -540,18 +576,18 @@ class Caja:
         self.cx = x_izq + self.ancho_sub / 2
         self.y = y
         if self.hijos:
-            total = sum(h.ancho_sub for h in self.hijos) + GAP_X * (len(self.hijos) - 1)
+            total = sum(h.ancho_sub for h in self.hijos) + self.gap_x * (len(self.hijos) - 1)
             cursor = x_izq + (self.ancho_sub - total) / 2
             for h in self.hijos:
-                h.posicionar(cursor, y + self.alto + GAP_Y)
-                cursor += h.ancho_sub + GAP_X
+                h.posicionar(cursor, y + self.alto + self.gap_y)
+                cursor += h.ancho_sub + self.gap_x
 
     def profundidad_y(self):
         base = self.y + self.alto
         return max([base] + [h.profundidad_y() for h in self.hijos])
 
 
-def construir_reporte(parser, formulas, raiz=None, metodo="tableau", meta_texto=""):
+def construir_reporte(parser, formulas, raiz=None, metodo="tableau", meta_texto="", preguntar=None):
     p = PERSONAJE
     out = []
 
@@ -566,10 +602,19 @@ def construir_reporte(parser, formulas, raiz=None, metodo="tableau", meta_texto=
     out.append("\n")
 
     if metodo == "adelante":
-        out.append(texto_adelante(formulas))
+        out.append(usar_adelante().texto_adelante(formulas, parser))
         return "".join(out)
     if metodo == "atras":
-        out.append(texto_atras(parser, formulas, meta_texto))
+        atras = usar_atras()
+        if meta_texto.strip():
+            dec(p["atras_intro"])
+            out.append("\n")
+            texto, _ = atras.texto_atras(parser, formulas, meta_texto, preguntar)
+        else:
+            dec(p["adivina_intro"])       # sin meta: Rayo pregunta hasta adivinar
+            out.append("\n")
+            texto, _ = atras.adivinar(formulas, parser, preguntar)
+        out.append(texto)
         return "".join(out)
 
     hojas = obtener_hojas(raiz)
@@ -604,6 +649,10 @@ class App:
         self.fuente.configure(size=10)
         self.fuente_b = self.fuente.copy()
         self.fuente_b.configure(weight="bold")
+        self.zoom = 1.0                      # factor de zoom del árbol
+        self.raiz = None                     # árbol dibujado actualmente
+        self.fuente_z = self.fuente.copy()   # fuentes que cambian con el zoom
+        self.fuente_zb = self.fuente_b.copy()
 
         panel = ttk.PanedWindow(root, orient="horizontal")
         panel.pack(fill="both", expand=True)
@@ -633,7 +682,7 @@ class App:
         self.txt_reglas = tk.Text(izq, height=8, wrap="word", font=self.fuente)
         self.txt_reglas.pack(fill="x", pady=(0, 6))
 
-        ttk.Label(izq, text="Meta (solo para encadenamiento hacia atrás):").pack(anchor="w")
+        ttk.Label(izq, text="Meta (solo hacia atrás; vacía = Rayo adivina):").pack(anchor="w")
         self.ent_meta = ttk.Entry(izq)
         self.ent_meta.pack(fill="x", pady=(0, 6))
 
@@ -673,6 +722,16 @@ class App:
         sb_atomos.pack(side="right", fill="y")
         self.tabla_atomos.pack(side="left", fill="x", expand=True)
 
+        barra = ttk.Frame(der)
+        barra.pack(side="top", fill="x")
+        ttk.Button(barra, text="Alejar −", command=lambda: self._zoom(1 / 1.25)).pack(side="left", padx=(0, 4))
+        ttk.Button(barra, text="Acercar +", command=lambda: self._zoom(1.25)).pack(side="left", padx=(0, 4))
+        ttk.Button(barra, text="100%", command=self._zoom_100).pack(side="left", padx=(0, 4))
+        ttk.Button(barra, text="Ajustar a la ventana", command=self._ajustar).pack(side="left", padx=(0, 8))
+        self.lbl_zoom = ttk.Label(barra, text="100%")
+        self.lbl_zoom.pack(side="left")
+        ttk.Label(barra, text="   (Ctrl + rueda del mouse también hace zoom)").pack(side="left")
+
         self.canvas = tk.Canvas(der, bg="white", highlightthickness=0)
         sb_y = ttk.Scrollbar(der, orient="vertical", command=self.canvas.yview)
         sb_x = ttk.Scrollbar(der, orient="horizontal", command=self.canvas.xview)
@@ -688,6 +747,15 @@ class App:
         self.canvas.bind("<Shift-MouseWheel>", lambda e: self.canvas.xview_scroll(-1 * (e.delta // 120), "units"))
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
+        # Zoom con Ctrl + rueda (Windows/Mac) y Ctrl + Button-4/5 (Linux)
+        self.canvas.bind("<Control-MouseWheel>", self._zoom_rueda)
+        self.canvas.bind("<Control-Button-4>", lambda e: self._zoom_rueda(e, 1))
+        self.canvas.bind("<Control-Button-5>", lambda e: self._zoom_rueda(e, -1))
+        # Zoom con teclado: Ctrl + / Ctrl - / Ctrl 0
+        root.bind("<Control-plus>", lambda e: self._zoom(1.25))
+        root.bind("<Control-equal>", lambda e: self._zoom(1.25))
+        root.bind("<Control-minus>", lambda e: self._zoom(1 / 1.25))
+        root.bind("<Control-Key-0>", lambda e: self._zoom_100())
 
         self.cargar_escenario()
         if self.cola is not None:
@@ -699,14 +767,14 @@ class App:
             while True:
                 tipo, dato = self.cola.get_nowait()
                 if tipo == "reglas":
-                    reglas, metodo, meta = dato
+                    reglas, metodo, meta, respuestas = dato
                     claves = [m for _, m in METODOS.values()]
                     self.combo_metodo.current(claves.index(metodo))
                     self.combo.current(len(self.combo["values"]) - 1)
                     self.txt_reglas.delete("1.0", "end")
                     self.txt_reglas.insert("1.0", "\n".join(reglas))
                     self._poner_meta(meta)
-                    self.resolver()
+                    self.resolver(respuestas)
                 elif tipo == "salir":
                     self.root.destroy()
                     return
@@ -735,7 +803,7 @@ class App:
         meta = ""
         if idx < len(claves):
             self.txt_reglas.insert("1.0", "\n".join(CASOS[claves[idx]][1]))
-            meta = METAS.get(claves[idx], "")
+            meta = ""   # vacía: en el método hacia atrás, Rayo adivina el modelo
         self._poner_meta(meta)
 
     def mostrar_atomos(self, parser=None):
@@ -748,7 +816,7 @@ class App:
     def limpiar(self):
         self.txt_reglas.delete("1.0", "end")
         self._poner_meta("")
-        self.canvas.delete("all")
+        self._vaciar()
         self.mostrar_atomos()
         self.mostrar_reporte("")
 
@@ -797,17 +865,28 @@ class App:
         self.txt_reglas.insert("1.0", "\n".join(reglas))
         self.lbl_estado.configure(text=f"✓ {len(reglas)} regla(s) cargadas de {ruta}")
 
+    def _preguntar_gui(self, nombre, texto, n, restantes=None):
+        """Ventana de pregunta: Sí = True, No = False, Cancelar = None (no sé)."""
+        extra = ""
+        if restantes:
+            extra = f"\n\n(Aún considero {len(restantes)}: {', '.join(restantes)})"
+        return messagebox.askyesnocancel(
+            f"Rayo McQueen – Pregunta {n}",
+            f"¿Es cierto que {texto}?{extra}\n\nSí = es cierto   ·   No = no es cierto   ·   Cancelar = no sé",
+            parent=self.root,
+        )
+
     def mostrar_reporte(self, texto):
         self.reporte.configure(state="normal")
         self.reporte.delete("1.0", "end")
         self.reporte.insert("1.0", texto)
         self.reporte.configure(state="disabled")
 
-    def resolver(self):
+    def resolver(self, respuestas=None):
         reglas = [l for l in self.txt_reglas.get("1.0", "end").splitlines() if l.strip()]
         if not reglas:
             self.mostrar_reporte("Escribe al menos una regla.")
-            self.canvas.delete("all")
+            self._vaciar()
             self.mostrar_atomos()
             return
 
@@ -815,7 +894,7 @@ class App:
         try:
             formulas = [parser.parsear(r) for r in reglas]
         except ValueError as e:
-            self.canvas.delete("all")
+            self._vaciar()
             self.mostrar_atomos()
             self.mostrar_reporte(
                 f"Mate: Rayo, hay un problema con la bitácora. {e}\n\n"
@@ -828,16 +907,25 @@ class App:
         meta = self.ent_meta.get().strip()
 
         if metodo == "tableau":
-            raiz = NodoTableau(formulas)
-            raiz.expandir()
+            try:
+                raiz = construir_tableau(formulas)
+            except TableauGrande:
+                self._vaciar()
+                self.mostrar_atomos(parser)
+                self.mostrar_reporte(f"Mate: Rayo, {MSG_GRANDE}")
+                return
             self.mostrar_reporte(construir_reporte(parser, formulas, raiz))
             self.mostrar_atomos(parser)
             self.dibujar(raiz)
         else:
-            reporte = construir_reporte(parser, formulas, None, metodo, meta)
+            if respuestas is not None:      # vienen de la consola: no se vuelve a preguntar
+                preguntar = lambda nombre, texto, n, restantes=None: respuestas.get(nombre)
+            else:
+                preguntar = self._preguntar_gui
+            reporte = construir_reporte(parser, formulas, None, metodo, meta, preguntar)
             self.mostrar_reporte(reporte)
             self.mostrar_atomos(parser)   # después del reporte: la meta puede crear un átomo
-            self.canvas.delete("all")
+            self._vaciar()
             self.canvas.configure(scrollregion=(0, 0, 0, 0))
             self.canvas.create_text(
                 MARGEN, MARGEN, anchor="nw", font=self.fuente,
@@ -846,9 +934,69 @@ class App:
             )
 
     # ---------- Dibujo ----------
-    def dibujar(self, raiz):
+    def _vaciar(self):
         self.canvas.delete("all")
-        arbol = Caja(raiz, PERSONAJE, self.fuente)
+        self.raiz = None
+
+    def _fuentes_zoom(self):
+        tam = max(3, round(10 * self.zoom))
+        self.fuente_z.configure(size=tam)
+        self.fuente_zb.configure(size=tam)
+
+    def _zoom(self, factor):
+        if self.raiz is None:
+            return
+        self.zoom = min(3.0, max(0.1, self.zoom * factor))
+        self.dibujar(self.raiz, conservar_vista=True)
+
+    def _zoom_100(self):
+        if self.raiz is None:
+            return
+        self.zoom = 1.0
+        self.dibujar(self.raiz, conservar_vista=True)
+
+    def _zoom_rueda(self, evento, sentido=None):
+        if sentido is None:
+            sentido = 1 if evento.delta > 0 else -1
+        self._zoom(1.15 if sentido > 0 else 1 / 1.15)
+        return "break"
+
+    def _ajustar(self):
+        """Elige el zoom con el que todo el árbol cabe en la ventana."""
+        if self.raiz is None:
+            return
+        self.canvas.update_idletasks()
+        cw = max(self.canvas.winfo_width(), 100)
+        ch = max(self.canvas.winfo_height(), 100)
+        self.zoom = 1.0
+        for _ in range(4):        # varias pasadas: las fuentes no escalan de forma exacta
+            self._fuentes_zoom()
+            arbol = Caja(self.raiz, PERSONAJE, self.fuente_z, self.zoom)
+            arbol.posicionar(MARGEN, MARGEN)
+            ancho = arbol.ancho_sub + 2 * MARGEN
+            alto = arbol.profundidad_y() + MARGEN
+            f = min(cw / ancho, ch / alto)
+            if 0.97 <= f <= 1.03:
+                break
+            self.zoom = min(1.5, max(0.1, self.zoom * f))
+        self.dibujar(self.raiz, conservar_vista=True)
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+
+    def dibujar(self, raiz, conservar_vista=False):
+        centro = None
+        if conservar_vista:       # al hacer zoom se mantiene el centro de lo que se está viendo
+            self.canvas.update_idletasks()
+            x0, x1 = self.canvas.xview()
+            y0, y1 = self.canvas.yview()
+            centro = ((x0 + x1) / 2, (y0 + y1) / 2)
+        else:
+            self.zoom = 1.0       # un árbol nuevo empieza al 100%
+        self._vaciar()
+        self.raiz = raiz
+        self._fuentes_zoom()
+
+        arbol = Caja(raiz, PERSONAJE, self.fuente_z, self.zoom)
         arbol.posicionar(MARGEN, MARGEN)
 
         ancho_total = arbol.ancho_sub + 2 * MARGEN
@@ -857,15 +1005,23 @@ class App:
 
         self._dibujar_aristas(arbol)
         self._dibujar_cajas(arbol)
+        self.lbl_zoom.configure(text=f"{round(self.zoom * 100)}%")
 
-        self.canvas.xview_moveto(0)
-        self.canvas.yview_moveto(0)
+        self.canvas.update_idletasks()
+        if centro:
+            vx0, vx1 = self.canvas.xview()
+            vy0, vy1 = self.canvas.yview()
+            self.canvas.xview_moveto(max(0, centro[0] - (vx1 - vx0) / 2))
+            self.canvas.yview_moveto(max(0, centro[1] - (vy1 - vy0) / 2))
+        else:
+            self.canvas.xview_moveto(0)
+            self.canvas.yview_moveto(0)
 
     def _dibujar_aristas(self, caja):
         for h in caja.hijos:
             self.canvas.create_line(
                 caja.cx, caja.y + caja.alto, h.cx, h.y,
-                fill="#7f8c8d", width=1.5, arrow="last",
+                fill="#7f8c8d", width=max(1, 1.5 * self.zoom), arrow="last",
             )
             self._dibujar_aristas(h)
 
@@ -873,18 +1029,18 @@ class App:
         est = ESTILOS[caja.tipo]
         x1, y1 = caja.cx - caja.ancho / 2, caja.y
         x2, y2 = caja.cx + caja.ancho / 2, caja.y + caja.alto
-        self.canvas.create_rectangle(x1, y1, x2, y2, fill=est["fill"], outline=est["line"], width=2)
+        self.canvas.create_rectangle(x1, y1, x2, y2, fill=est["fill"], outline=est["line"], width=max(1, 2 * self.zoom))
 
-        paso = self.fuente.metrics("linespace")
-        y = y1 + PAD_Y
+        paso = self.fuente_z.metrics("linespace")
+        y = y1 + PAD_Y * self.zoom
         for linea in caja.lineas:
             self.canvas.create_text(caja.cx, y, text=linea, anchor="n",
-                                    font=self.fuente, fill="#222222")
+                                    font=self.fuente_z, fill="#222222")
             y += paso
         y += 4
         for linea in caja.estado:
             self.canvas.create_text(caja.cx, y, text=linea, anchor="n",
-                                    font=self.fuente_b, fill=est["estado"])
+                                    font=self.fuente_zb, fill=est["estado"])
             y += paso
 
         for h in caja.hijos:
