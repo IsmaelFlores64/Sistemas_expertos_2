@@ -109,11 +109,33 @@ def resumen_hablado(reporte, maximo=1200, omitir=()):
 # ------------------------------------------------------------------
 # Micrófono y voz
 # ------------------------------------------------------------------
+_PISTAS_ES = ("spanish", "español", "espanol", "es-", "es_", "sabina", "helena", "pablo",
+              "raul", "dalia", "jorge", "laura", "mexic")
+
+
+def listar_voces():
+    """Voces instaladas en el sistema: [(id, nombre, es_español)], las de español primero."""
+    try:
+        import pyttsx3
+    except ImportError:
+        raise VozError(f"Falta la librería pyttsx3. Instálala con:\n  {INSTALAR}")
+    Voz._iniciar_com()
+    try:
+        motor = pyttsx3.init()
+        voces = [(str(v.id), str(getattr(v, "name", v.id)), Voz._es_espanol(v))
+                 for v in (motor.getProperty("voices") or [])]
+    except Exception as e:
+        raise VozError(f"No pude leer las voces del sistema: {e}")
+    return sorted(voces, key=lambda x: not x[2])
+
+
 class Voz:
     def __init__(self, idioma="es-MX"):
         self.idioma = idioma          # idioma del reconocimiento (es-MX, es-ES, es-AR...)
         self.aviso = ""               # avisos (por ejemplo: no hay voz en español)
         self.ultimo_oido = ""         # lo último que se reconoció
+        self.voz_id = None            # voz elegida (None = automática, en español si hay)
+        self.velocidad = 175          # palabras por minuto aproximadas
 
     # ---- reconocimiento (voz -> texto) ----
     @staticmethod
@@ -215,13 +237,19 @@ class Voz:
             except Exception:
                 pass
 
+    @staticmethod
+    def _es_espanol(v):
+        busca = " ".join([str(getattr(v, "name", "")), str(getattr(v, "id", "")),
+                          " ".join(str(i) for i in (getattr(v, "languages", None) or []))]).lower()
+        return any(p in busca for p in _PISTAS_ES)
+
     def _elegir_voz(self, motor):
-        pistas = ("spanish", "español", "espanol", "es-", "es_", "sabina", "helena", "pablo",
-                  "raul", "dalia", "jorge", "laura", "mexic")
+        if self.voz_id:                       # el usuario eligió una voz
+            motor.setProperty("voice", self.voz_id)
+            self.aviso = ""
+            return
         for v in motor.getProperty("voices") or []:
-            busca = " ".join([str(getattr(v, "name", "")), str(getattr(v, "id", "")),
-                              " ".join(str(i) for i in (getattr(v, "languages", None) or []))]).lower()
-            if any(p in busca for p in pistas):
+            if self._es_espanol(v):
                 motor.setProperty("voice", v.id)
                 self.aviso = ""
                 return
@@ -241,7 +269,7 @@ class Voz:
         try:
             motor = pyttsx3.init()
             self._elegir_voz(motor)
-            motor.setProperty("rate", 175)
+            motor.setProperty("rate", self.velocidad)
             motor.say(texto)
             motor.runAndWait()
             motor.stop()

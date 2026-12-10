@@ -319,7 +319,7 @@ _SIN_VOZ = object()      # la voz no pudo responder: se usa el cuadro de diálog
 def usar_voz():
     """Carga interfaz_voz.py solo cuando se activa la voz."""
     return _cargar("interfaz_voz", ("Voz", "interpretar_respuesta", "normalizar_dictado", "resumen_hablado"),
-                   "14,500 bytes")
+                   "15,500 bytes")
 
 def usar_atras():
     """Carga encadenamiento_atras.py solo cuando se necesita."""
@@ -797,6 +797,20 @@ class App:
         ttk.Checkbutton(fila_voz2, text="Modo voz (Rayo habla y escucha)", variable=self.var_voz,
                         command=self.alternar_voz).pack(side="left")
         ttk.Button(fila_voz2, text="Leer respuesta", command=self.leer_respuesta).pack(side="left", padx=6)
+        fila_voz3 = ttk.Frame(voz_marco)
+        fila_voz3.pack(fill="x", pady=(4, 0))
+        ttk.Label(fila_voz3, text="Voz:").pack(side="left")
+        self.combo_voz = ttk.Combobox(fila_voz3, state="readonly", width=26, values=["Automática (español)"])
+        self.combo_voz.current(0)
+        self.combo_voz.pack(side="left", padx=4)
+        self.combo_voz.bind("<ButtonPress-1>", lambda e: self._cargar_voces())   # lista las voces al abrir
+        self.combo_voz.bind("<<ComboboxSelected>>", self.cambiar_voz)
+        self.combo_vel = ttk.Combobox(fila_voz3, state="readonly", width=8, values=["Lenta", "Normal", "Rápida"])
+        self.combo_vel.current(1)
+        self.combo_vel.pack(side="left")
+        self.combo_vel.bind("<<ComboboxSelected>>", self.cambiar_voz)
+        ttk.Button(fila_voz3, text="Probar voz", command=self.probar_voz).pack(side="left", padx=6)
+        self._ids_voces = []
 
         self.lbl_estado = ttk.Label(izq, text="", foreground="#2e8b57")
         self.lbl_estado.pack(anchor="w", pady=(0, 4))
@@ -1022,6 +1036,44 @@ class App:
         if "error" in resultado:
             raise resultado["error"]
         return resultado.get("valor")
+
+    def _cargar_voces(self):
+        """Llena la lista con las voces instaladas en el sistema (solo la primera vez)."""
+        if self._ids_voces:
+            return
+        try:
+            voces = self._en_hilo(usar_voz().listar_voces)
+        except Exception as e:
+            messagebox.showwarning("Voz", str(e))
+            return
+        self._ids_voces = [v[0] for v in voces]
+        self.combo_voz.configure(values=["Automática (español)"] +
+                                 [f"{n}{'  (español)' if es else ''}" for _, n, es in voces])
+
+    def cambiar_voz(self, _evento=None):
+        """Aplica la voz y la velocidad elegidas."""
+        try:
+            voz = self._voz()
+        except Exception as e:
+            messagebox.showwarning("Voz", str(e))
+            return
+        i = self.combo_voz.current()
+        voz.voz_id = self._ids_voces[i - 1] if 0 < i <= len(self._ids_voces) else None
+        voz.velocidad = (140, 175, 215)[self.combo_vel.current()]
+
+    def probar_voz(self):
+        if self._ocupado:
+            return
+        self._ocupado = True
+        try:
+            self._cargar_voces()
+            self.cambiar_voz()
+            voz = self._voz()
+            self._en_hilo(lambda: voz.hablar("Hola, piloto. Así suena esta voz."))
+        except Exception as e:
+            messagebox.showwarning("Voz", str(e))
+        finally:
+            self._ocupado = False
 
     def _dictar(self, aviso):
         """Escucha una frase por el micrófono. Devuelve el texto listo, o None."""
