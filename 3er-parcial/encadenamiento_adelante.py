@@ -1,3 +1,12 @@
+"""
+ENCADENAMIENTO HACIA ADELANTE
+-----------------------------
+A partir de los HECHOS, dispara las reglas "si ... entonces ..." y deduce todo lo que
+se pueda concluir, mostrando el orden en que se dispara cada regla.
+
+Lo llama arboles_semanticos_completo.py cuando el usuario elige este método.
+Prueba rápida por separado:  python encadenamiento_adelante.py
+"""
 from arboles_semanticos_completo import Not, extraer_base, _es_conj_literales, _aplanar, con_mayusculas
 
 

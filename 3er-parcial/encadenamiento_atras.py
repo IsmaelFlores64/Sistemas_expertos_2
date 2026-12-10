@@ -1,3 +1,4 @@
+import re
 from arboles_semanticos_completo import Atom, Not, es_literal, extraer_base, con_mayusculas, PERSONAJE
 
 SI, NO, TAL_VEZ = "si", "no", "tal vez"
@@ -246,7 +247,8 @@ def adivinar(formulas, parser, preguntar):
         ok, traza, cadena, _ = encadenar_atras(ganador, hechos, reglas, parser, None, respuestas)
         out += _bloque_cadena(ok, traza, cadena)
         out.append("")
-        out.append(f"  Rayo McQueen: ¡Ka-chow! ¡Ya lo tengo, piloto! Tu carro es: {_texto(ganador, parser)}.")
+        modelo = re.sub(r"^es (un|una)\s+", "", _texto(ganador, parser))
+        out.append(f"  Rayo McQueen: ¡Ka-chow! ¡Ya lo tengo, piloto! Tu carro es: {modelo}.")
         for quien, msg in p["adivina_si"]:
             out.append(f"  {quien}: {msg}")
     else:

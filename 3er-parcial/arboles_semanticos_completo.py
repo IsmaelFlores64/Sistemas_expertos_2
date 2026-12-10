@@ -4,6 +4,10 @@ import queue
 import textwrap
 import threading
 import importlib
+import importlib.util
+import time
+import os
+import unicodedata
 
 # Los módulos de encadenamiento (encadenamiento_adelante.py y encadenamiento_atras.py)
 # importan este archivo. Si este archivo se ejecuta directamente, esta línea hace que
@@ -229,19 +233,97 @@ def extraer_base(formulas):
     return hechos, reglas, ignoradas
 
 
-def _cargar(nombre):
+def _solo_letras(texto):
+    """'Encadenamiento atrás (1)' -> 'encadenamientoatras' (para reconocer nombres mal escritos)."""
+    t = unicodedata.normalize("NFD", texto.lower())
+    return re.sub(r"[^a-z]", "", "".join(c for c in t if unicodedata.category(c) != "Mn"))
+
+def _similares(nombre, carpetas):
+    """Archivos .py con nombre parecido a 'nombre' en esas carpetas -> [(ruta, bytes)]."""
+    vistos, res = set(), []
+    for c in carpetas:
+        try:
+            nombres = os.listdir(c)
+        except OSError:
+            continue
+        for f in nombres:
+            ruta = os.path.join(c, f)
+            real = os.path.realpath(ruta)
+            if f.lower().endswith(".py") and _solo_letras(f[:-3]) == _solo_letras(nombre) and real not in vistos:
+                vistos.add(real)
+                try:
+                    res.append((ruta, os.path.getsize(ruta)))
+                except OSError:
+                    pass
+    return res
+
+def _cargar(nombre, requeridas=(), peso_aprox=""):
+    """Importa el módulo de encadenamiento y comprueba que tenga las funciones que se usarán.
+    - Si el archivo se guardó después de abrir el programa, lo vuelve a leer.
+    - Si el archivo está vacío pero hay otra copia buena parecida (p. ej. «… (1).py»)
+      en la carpeta, en la carpeta superior o en Descargas, usa esa.
+    - Si no, explica qué archivos encontró y cuánto pesa cada uno."""
+    carpeta = os.path.dirname(os.path.abspath(__file__))
+
+    def completo(m):
+        return m is not None and all(hasattr(m, f) for f in requeridas)
+
+    modulo = None
     try:
-        return importlib.import_module(nombre)
-    except ImportError as e:
-        raise ImportError(f"No encontré {nombre}.py: ponlo en la misma carpeta que este archivo.") from e
+        modulo = importlib.import_module(nombre)
+    except ModuleNotFoundError as e:
+        if e.name != nombre:          # falla algo DENTRO del módulo: que se vea el error real
+            raise
+    if modulo is not None and not completo(modulo):
+        try:
+            importlib.invalidate_caches()
+            modulo = importlib.reload(modulo)
+        except Exception:
+            pass
+    if completo(modulo):
+        return modulo
+
+    home = os.path.expanduser("~")
+    carpetas = [carpeta, os.path.dirname(carpeta), os.getcwd(),
+                os.path.join(home, "Downloads"), os.path.join(home, "Descargas")]
+    copias = sorted(_similares(nombre, carpetas), key=lambda x: -x[1])
+    for ruta, peso in copias:
+        if peso == 0:
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(nombre, ruta)
+            candidato = importlib.util.module_from_spec(spec)
+            sys.modules[nombre] = candidato
+            spec.loader.exec_module(candidato)
+        except Exception:
+            sys.modules.pop(nombre, None)
+            continue
+        if completo(candidato):
+            return candidato
+        sys.modules.pop(nombre, None)
+
+    lista = "\n".join(f"    - {r}  ({b} bytes)" for r, b in copias) or "    (no encontré ninguno)"
+    raise ImportError(
+        f"No puedo usar {nombre}.py: falta o está vacío/incompleto.\n"
+        f"Carpeta del programa: {carpeta}\n"
+        f"Archivos con ese nombre que encontré:\n{lista}\n"
+        f"El bueno debe pesar unos {peso_aprox or 'varios KB'} y tener las funciones: {', '.join(requeridas)}.\n"
+        f"Copia ese archivo a la carpeta del programa y vuelve a intentar.")
 
 def usar_adelante():
     """Carga encadenamiento_adelante.py solo cuando se necesita."""
-    return _cargar("encadenamiento_adelante")
+    return _cargar("encadenamiento_adelante", ("texto_adelante",), "3,900 bytes")
+
+_SIN_VOZ = object()      # la voz no pudo responder: se usa el cuadro de diálogo
+
+def usar_voz():
+    """Carga interfaz_voz.py solo cuando se activa la voz."""
+    return _cargar("interfaz_voz", ("Voz", "interpretar_respuesta", "normalizar_dictado", "resumen_hablado"),
+                   "14,500 bytes")
 
 def usar_atras():
     """Carga encadenamiento_atras.py solo cuando se necesita."""
-    return _cargar("encadenamiento_atras")
+    return _cargar("encadenamiento_atras", ("texto_atras", "adivinar"), "12,300 bytes")
 
 
 # ---------4. PERSONAJE Y ESCENARIOS--------
@@ -518,7 +600,11 @@ def menu_consola(cola=None):
             ayuda = f"ej. «{ejemplo}»; " if ejemplo else ""
             meta = input(f"Meta a probar ({ayuda}Enter = que Rayo adivine): ").strip()
 
-        respuestas = resolver(reglas, PERSONAJE, metodo, meta)
+        try:
+            respuestas = resolver(reglas, PERSONAJE, metodo, meta)
+        except ImportError as e:          # falta un archivo de encadenamiento
+            print(f"\n  Mate: Rayo, {e}")
+            continue
         if cola is not None:
             cola.put(("reglas", (reglas, metodo, meta, respuestas)))   # la ventana muestra lo mismo
         input("\nPresiona Enter para volver al menú...")
@@ -642,6 +728,9 @@ class App:
     def __init__(self, root, cola=None):
         self.root = root
         self.cola = cola
+        self.voz = None              # se crea la primera vez que se usa la voz
+        self._ocupado = False        # hay un dictado en curso
+        self._resolviendo = False    # hay una consulta en curso
         root.title("Árboles semánticos – Rayo McQueen y Mate")
         root.geometry("1300x780")
 
@@ -695,6 +784,19 @@ class App:
         botones2.pack(fill="x", pady=(0, 4))
         ttk.Button(botones2, text="Guardar reglas", command=self.guardar_reglas).pack(side="left")
         ttk.Button(botones2, text="Cargar reglas", command=self.cargar_reglas).pack(side="left", padx=6)
+
+        voz_marco = ttk.LabelFrame(izq, text="Voz", padding=4)
+        voz_marco.pack(fill="x", pady=(0, 4))
+        fila_voz = ttk.Frame(voz_marco)
+        fila_voz.pack(fill="x")
+        ttk.Button(fila_voz, text="Dictar regla o hecho", command=self.dictar_regla).pack(side="left")
+        ttk.Button(fila_voz, text="Dictar meta", command=self.dictar_meta).pack(side="left", padx=6)
+        fila_voz2 = ttk.Frame(voz_marco)
+        fila_voz2.pack(fill="x", pady=(4, 0))
+        self.var_voz = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fila_voz2, text="Modo voz (Rayo habla y escucha)", variable=self.var_voz,
+                        command=self.alternar_voz).pack(side="left")
+        ttk.Button(fila_voz2, text="Leer respuesta", command=self.leer_respuesta).pack(side="left", padx=6)
 
         self.lbl_estado = ttk.Label(izq, text="", foreground="#2e8b57")
         self.lbl_estado.pack(anchor="w", pady=(0, 4))
@@ -865,8 +967,24 @@ class App:
         self.txt_reglas.insert("1.0", "\n".join(reglas))
         self.lbl_estado.configure(text=f"✓ {len(reglas)} regla(s) cargadas de {ruta}")
 
+    def resolver(self, respuestas=None):
+        if self._resolviendo:
+            return
+        self._resolviendo = True
+        try:
+            self._resolver_interno(respuestas)
+            if self.var_voz.get():            # modo voz: Rayo dice la respuesta
+                self.leer_respuesta()
+        finally:
+            self._resolviendo = False
+
     def _preguntar_gui(self, nombre, texto, n, restantes=None):
-        """Ventana de pregunta: Sí = True, No = False, Cancelar = None (no sé)."""
+        """Pregunta del Akinator. Con el modo voz activo Rayo la dice y escucha la respuesta;
+        si no la entiende (o falla la voz), sale un cuadro: Sí = True, No = False, Cancelar = no sé."""
+        if self.var_voz.get():
+            r = self._preguntar_voz(texto, n)
+            if r is not _SIN_VOZ:
+                return r
         extra = ""
         if restantes:
             extra = f"\n\n(Aún considero {len(restantes)}: {', '.join(restantes)})"
@@ -876,13 +994,138 @@ class App:
             parent=self.root,
         )
 
+    # ---------- Voz ----------
+    def _voz(self):
+        if self.voz is None:
+            self.voz = usar_voz().Voz()
+        return self.voz
+
+    def _estado_voz(self, texto):
+        self.lbl_estado.configure(text=texto, foreground="#2e8b57")
+        self.root.update()
+
+    def _en_hilo(self, funcion):
+        """Corre 'funcion' en otro hilo (micrófono / voz) sin congelar la ventana."""
+        resultado = {}
+
+        def trabajo():
+            try:
+                resultado["valor"] = funcion()
+            except Exception as e:
+                resultado["error"] = e
+
+        hilo = threading.Thread(target=trabajo, daemon=True)
+        hilo.start()
+        while hilo.is_alive():
+            self.root.update()
+            time.sleep(0.03)
+        if "error" in resultado:
+            raise resultado["error"]
+        return resultado.get("valor")
+
+    def _dictar(self, aviso):
+        """Escucha una frase por el micrófono. Devuelve el texto listo, o None."""
+        if self._ocupado:
+            return None
+        self._ocupado = True
+        try:
+            voz = self._voz()
+            self._estado_voz(aviso)
+            texto = self._en_hilo(voz.escuchar)
+            if texto is None:
+                self._estado_voz("No escuché nada. Intenta otra vez.")
+                return None
+            if texto == "":
+                self._estado_voz("No te entendí. Intenta otra vez.")
+                return None
+            self._estado_voz(f"Escuché: «{texto}»")
+            return usar_voz().normalizar_dictado(texto)
+        except Exception as e:          # falta una librería, no hay micrófono, sin internet...
+            self.lbl_estado.configure(text="")
+            messagebox.showwarning("Voz", str(e))
+            return None
+        finally:
+            self._ocupado = False
+
+    def dictar_regla(self):
+        texto = self._dictar("Escuchando... di una regla o un hecho (por ejemplo: «si tiene techo bajo entonces es un deportivo»)")
+        if not texto:
+            return
+        actual = self.txt_reglas.get("1.0", "end").strip()
+        self.txt_reglas.delete("1.0", "end")
+        self.txt_reglas.insert("1.0", (actual + "\n" if actual else "") + texto)
+        self.combo.current(len(self.combo["values"]) - 1)      # «Mis propias reglas»
+
+    def dictar_meta(self):
+        texto = self._dictar("Escuchando... di la meta (por ejemplo: «es un Porsche 911»)")
+        if texto:
+            self._poner_meta(texto)
+
+    def alternar_voz(self):
+        """Activa o desactiva el modo voz; al activarlo revisa que todo esté instalado."""
+        if not self.var_voz.get():
+            self._estado_voz("Modo voz desactivado.")
+            return
+        try:
+            voz = self._voz()
+            ok, detalle = voz.comprobar()
+            if not ok:
+                self.var_voz.set(False)
+                messagebox.showwarning("Voz", "Al modo voz le falta algo:\n\n" + detalle)
+                return
+            if voz.aviso:
+                messagebox.showinfo("Voz", voz.aviso)
+            self._estado_voz("Modo voz activado: Rayo habla y escucha.")
+            self._en_hilo(lambda: voz.hablar("Modo voz activado. Soy Rayo McQueen, te escucho."))
+        except Exception as e:
+            self.var_voz.set(False)
+            messagebox.showwarning("Voz", str(e))
+
+    def _preguntar_voz(self, texto, n):
+        """Rayo dice la pregunta y escucha sí / no / no sé. Devuelve True, False, None o _SIN_VOZ."""
+        try:
+            voz_mod = usar_voz()
+            voz = self._voz()
+            self._estado_voz(f"Pregunta {n}: ¿es cierto que {texto}?  (responde sí, no o no sé)")
+            r = self._en_hilo(lambda: voz.preguntar_si_no(f"Pregunta {n}. ¿Es cierto que {texto}?"))
+        except Exception as e:
+            messagebox.showwarning("Voz", f"{e}\n\nSigo con cuadros de pregunta.")
+            self.var_voz.set(False)
+            return _SIN_VOZ
+        if r == voz_mod.NADA:
+            return _SIN_VOZ
+        self._estado_voz(f"Entendí: «{voz.ultimo_oido}»")
+        return {voz_mod.SI: True, voz_mod.NO: False, voz_mod.NOSE: None}[r]
+
+    def leer_respuesta(self):
+        """Rayo dice en voz alta lo importante del informe."""
+        if self._ocupado:
+            return
+        self._ocupado = True
+        try:
+            voz_mod = usar_voz()
+            voz = self._voz()
+            omitir = [m for clave in ("saludo", "atras_intro", "adivina_intro") for _, m in PERSONAJE[clave]]
+            resumen = voz_mod.resumen_hablado(self.reporte.get("1.0", "end"), omitir=omitir)
+            if not resumen:
+                self._estado_voz("No hay nada que leer todavía.")
+                return
+            self._estado_voz("Rayo está hablando...")
+            self._en_hilo(lambda: voz.hablar(resumen))
+            self._estado_voz("")
+        except Exception as e:
+            self.lbl_estado.configure(text="")
+            messagebox.showwarning("Voz", str(e))
+        finally:
+            self._ocupado = False
+
     def mostrar_reporte(self, texto):
         self.reporte.configure(state="normal")
         self.reporte.delete("1.0", "end")
         self.reporte.insert("1.0", texto)
         self.reporte.configure(state="disabled")
 
-    def resolver(self, respuestas=None):
+    def _resolver_interno(self, respuestas=None):
         reglas = [l for l in self.txt_reglas.get("1.0", "end").splitlines() if l.strip()]
         if not reglas:
             self.mostrar_reporte("Escribe al menos una regla.")
@@ -922,7 +1165,12 @@ class App:
                 preguntar = lambda nombre, texto, n, restantes=None: respuestas.get(nombre)
             else:
                 preguntar = self._preguntar_gui
-            reporte = construir_reporte(parser, formulas, None, metodo, meta, preguntar)
+            try:
+                reporte = construir_reporte(parser, formulas, None, metodo, meta, preguntar)
+            except ImportError as e:      # falta un archivo de encadenamiento
+                self._vaciar()
+                self.mostrar_reporte(str(e))
+                return
             self.mostrar_reporte(reporte)
             self.mostrar_atomos(parser)   # después del reporte: la meta puede crear un átomo
             self._vaciar()
